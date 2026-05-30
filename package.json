@@ -1,0 +1,21 @@
+{
+  "name": "staging-plugin",
+  "version": "0.2.0",
+  "main": "./index.ts",
+  "scripts": {
+    "build:canvas": "esbuild canvas-app.tsx --bundle --outfile=canvas-bundle.js --format=iife --platform=browser --target=chrome120 --minify"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.1",
+    "@types/react": "^18",
+    "@types/react-dom": "^18",
+    "asuka-plugin-types": "file:D:/DESKTOP/AGENT_WORKSPACES/asuka/types",
+    "electron": "^42.3.0",
+    "esbuild": "^0.25.0"
+  },
+  "dependencies": {
+    "react": "^18",
+    "react-dom": "^18",
+    "tldraw": "^3.11.0"
+  }
+}
