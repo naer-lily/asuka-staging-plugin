@@ -741,10 +741,64 @@ function CanvasInternals() {
 }
 
 // ============================================================
-// Add item from main process to canvas
+// Add item from main process to canvas (spiral collision layout)
 // ============================================================
 
-let addCounter = 0
+interface Rect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+function getAllPageRects(editor: Editor): Rect[] {
+  const shapes = editor.getCurrentPageShapes()
+  return shapes.map((s) => {
+    const b = editor.getShapePageBounds(s)
+    return b ? { x: b.x, y: b.y, w: b.w, h: b.h } : { x: s.x, y: s.y, w: 0, h: 0 }
+  }).filter((r) => r.w > 0 && r.h > 0)
+}
+
+function rectsOverlap(a: Rect, b: Rect): boolean {
+  return !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
+}
+
+function findNonOverlappingPosition(editor: Editor, w: number, h: number, cx: number, cy: number): { x: number; y: number } {
+  const existing = getAllPageRects(editor)
+  const step = 24
+  const maxIter = 2000
+  const newRect: Rect = { x: cx - w / 2, y: cy - h / 2, w, h }
+
+  // Fast check: if center is free, use it
+  if (!existing.some((r) => rectsOverlap(r, newRect))) {
+    return { x: newRect.x, y: newRect.y }
+  }
+
+  // Spiral outward to find an empty spot
+  let radius = step
+  for (let iter = 0; iter < maxIter; iter++) {
+    const circumference = 2 * Math.PI * radius
+    const points = Math.max(8, Math.floor(circumference / step))
+    for (let i = 0; i < points; i++) {
+      const angle = (2 * Math.PI * i) / points + (iter * 0.1)
+      const nx = cx + Math.cos(angle) * radius - w / 2
+      const ny = cy + Math.sin(angle) * radius - h / 2
+      const candidate: Rect = { x: nx, y: ny, w, h }
+      if (!existing.some((r) => rectsOverlap(r, candidate))) {
+        return { x: nx, y: ny }
+      }
+    }
+    radius += step * 0.6
+  }
+
+  // Fallback: just offset from center
+  const fallbackCol = Math.floor(Math.random() * 6)
+  const fallbackRow = Math.floor(Math.random() * 6)
+  return {
+    x: cx - w / 2 + fallbackCol * 80,
+    y: cy - h / 2 + fallbackRow * 80,
+  }
+}
 
 async function addItemToCanvas(editor: Editor, item: CanvasItem) {
   const vp = editor.getViewportScreenBounds()
@@ -753,29 +807,26 @@ async function addItemToCanvas(editor: Editor, item: CanvasItem) {
     y: vp.y + vp.h / 2,
   })
 
-  // Cascade multiple items
-  const offset = (addCounter++ % 10) * 30
-
-  const x = center.x - 125 + offset
-  const y = center.y - 75 + offset
-
   const id = createShapeId()
 
   if (item.kind === 'text' || item.kind === 'html') {
+    const w = 260; const h = 160
+    const pos = findNonOverlappingPosition(editor, w, h, center.x, center.y)
     editor.createShape<NoteShape>({
       id,
       type: NOTE_TYPE,
-      x,
-      y,
-      props: { content: item.content || '', w: 260, h: 160 },
+      x: pos.x,
+      y: pos.y,
+      props: { content: item.content || '', w, h },
     })
   } else if (item.kind === 'image') {
     const dims = await getImageDims(item.filePath || '')
+    const pos = findNonOverlappingPosition(editor, dims.w, dims.h, center.x, center.y)
     editor.createShape<ImageShape>({
       id,
       type: IMAGE_TYPE,
-      x: center.x - dims.w / 2 + offset,
-      y: center.y - dims.h / 2 + offset,
+      x: pos.x,
+      y: pos.y,
       props: {
         filePath: item.filePath || '',
         fileName: item.fileName || 'image',
@@ -784,17 +835,19 @@ async function addItemToCanvas(editor: Editor, item: CanvasItem) {
       },
     })
   } else if (item.kind === 'file') {
+    const w = 230; const h = 90
+    const pos = findNonOverlappingPosition(editor, w, h, center.x, center.y)
     editor.createShape<FileShape>({
       id,
       type: FILE_TYPE,
-      x,
-      y,
+      x: pos.x,
+      y: pos.y,
       props: {
         filePath: item.filePath || '',
         fileName: item.fileName || 'file',
         fileSize: item.fileSize || 0,
-        w: 230,
-        h: 90,
+        w,
+        h,
       },
     })
   }
