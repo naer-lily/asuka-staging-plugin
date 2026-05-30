@@ -19,6 +19,15 @@ contextBridge.exposeInMainWorld('asukaCanvas', {
   /** Copy content to system clipboard */
   copyToClipboard: (type, data) => ipcRenderer.invoke('canvas:copyToClipboard', type, data),
 
+  /** Copy file paths to system clipboard as file references (like file manager copy) */
+  copyFilesToClipboard: (paths) => ipcRenderer.invoke('canvas:copyFilesToClipboard', paths),
+
+  /** Get items stashed while canvas was closed */
+  getPendingItems: () => ipcRenderer.invoke('canvas:getPendingItems'),
+
+  /** Clear stashed pending items after they've been added to canvas */
+  clearPendingItems: () => ipcRenderer.invoke('canvas:clearPendingItems'),
+
   /** Save pasted image blob to staging dir, returns file path */
   saveImage: (data) => ipcRenderer.invoke('canvas:saveImage', data),
 

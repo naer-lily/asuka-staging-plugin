@@ -78,7 +78,10 @@ interface AsukaCanvasAPI {
   saveState(state: string): Promise<void>
   openFile(path: string): Promise<void>
   copyToClipboard(type: string, data: string): Promise<void>
+  copyFilesToClipboard(paths: string[]): Promise<void>
   saveImage(data: number[]): Promise<string>
+  getPendingItems(): Promise<CanvasItem[]>
+  clearPendingItems(): Promise<void>
   onItemsAdded(callback: (items: CanvasItem[]) => void): void
   onSaveAndClose(callback: () => void): void
   closeWindow(): void
@@ -100,6 +103,15 @@ function formatFileSize(bytes: number): string {
 
 function toFileUrl(winPath: string): string {
   return 'file:///' + winPath.replace(/\\/g, '/')
+}
+
+function getImageDims(filePath: string): Promise<{ w: number; h: number }> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight })
+    img.onerror = () => resolve({ w: 400, h: 300 })
+    img.src = toFileUrl(filePath)
+  })
 }
 
 // ============================================================
@@ -139,37 +151,45 @@ function StagingMenuItems() {
   }
 
   const fileShapes = ourShapes.filter(isFileShape)
-  if (fileShapes.length === 1) {
-    items.push(
-      <TldrawUiMenuItem
-        key="open"
-        id="open-file"
-        label="打开文件"
-        onSelect={() => asuka.openFile(fileShapes[0].props.filePath)}
-      />,
-    )
+  if (fileShapes.length >= 1) {
+    if (fileShapes.length === 1) {
+      items.push(
+        <TldrawUiMenuItem
+          key="open"
+          id="open-file"
+          label="打开文件"
+          onSelect={() => asuka.openFile(fileShapes[0].props.filePath)}
+        />,
+      )
+      items.push(
+        <TldrawUiMenuItem
+          key="copy-name"
+          id="copy-file-name"
+          label="复制文件名"
+          onSelect={() => asuka.copyToClipboard('file-name', fileShapes[0].props.filePath)}
+        />,
+      )
+      items.push(
+        <TldrawUiMenuItem
+          key="copy"
+          id="copy-path"
+          label="复制路径"
+          onSelect={() => asuka.copyToClipboard('file', fileShapes[0].props.filePath)}
+        />,
+      )
+    }
     items.push(
       <TldrawUiMenuItem
         key="copy-file"
         id="copy-file-binary"
-        label="复制文件"
-        onSelect={() => asuka.copyToClipboard('file-binary', fileShapes[0].props.filePath)}
-      />,
-    )
-    items.push(
-      <TldrawUiMenuItem
-        key="copy-name"
-        id="copy-file-name"
-        label="复制文件名"
-        onSelect={() => asuka.copyToClipboard('file-name', fileShapes[0].props.filePath)}
-      />,
-    )
-    items.push(
-      <TldrawUiMenuItem
-        key="copy"
-        id="copy-path"
-        label="复制路径"
-        onSelect={() => asuka.copyToClipboard('file', fileShapes[0].props.filePath)}
+        label={fileShapes.length === 1 ? '复制文件' : `复制文件 (${fileShapes.length})`}
+        onSelect={() => {
+          if (fileShapes.length === 1) {
+            asuka.copyToClipboard('file-binary', fileShapes[0].props.filePath)
+          } else {
+            asuka.copyFilesToClipboard(fileShapes.map((s) => s.props.filePath))
+          }
+        }}
       />,
     )
   }
@@ -338,6 +358,9 @@ class ImageShapeUtil extends ShapeUtil<ImageShape> {
       )
     }
 
+    const defaultDims = this.getDefaultProps()
+    const needsCorrection = shape.props.w === defaultDims.w && shape.props.h === defaultDims.h
+
     return (
       <HTMLContainer
         style={{
@@ -356,13 +379,26 @@ class ImageShapeUtil extends ShapeUtil<ImageShape> {
           src={toFileUrl(shape.props.filePath)}
           alt={shape.props.fileName}
           style={{
-            maxWidth: '100%',
-            maxHeight: '100%',
-            objectFit: 'contain',
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
             pointerEvents: 'none',
             userSelect: 'none',
           }}
           draggable={false}
+          onLoad={(e) => {
+            if (!needsCorrection) return
+            const img = e.currentTarget
+            const nw = img.naturalWidth
+            const nh = img.naturalHeight
+            if (nw > 0 && nh > 0 && (nw !== shape.props.w || nh !== shape.props.h)) {
+              this.editor?.updateShape<ImageShape>({
+                id: shape.id,
+                type: IMAGE_TYPE,
+                props: { ...shape.props, w: nw, h: nh },
+              })
+            }
+          }}
         />
       </HTMLContainer>
     )
@@ -548,15 +584,28 @@ function CanvasInternals() {
         console.error('Failed to load canvas state:', e)
       }
 
+      // Load pending items (stashed while canvas was closed)
+      try {
+        const pending = await asuka.getPendingItems()
+        if (pending && pending.length > 0) {
+          for (const item of pending) {
+            await addItemToCanvas(editor, item)
+          }
+          await asuka.clearPendingItems()
+        }
+      } catch (e) {
+        console.error('Failed to load pending items:', e)
+      }
+
       // Save on changes
       const unlisten = editor.store.listen(() => {
         debouncedSave()
       })
 
       // Listen for new items from main process
-      asuka.onItemsAdded((items: CanvasItem[]) => {
+      asuka.onItemsAdded(async (items: CanvasItem[]) => {
         for (const item of items) {
-          addItemToCanvas(editor, item)
+          await addItemToCanvas(editor, item)
         }
       })
 
@@ -603,17 +652,18 @@ function CanvasInternals() {
               y: vp.y + vp.h / 2,
             })
 
+            const dims = await getImageDims(filePath)
             const offset = i * 40
             editor.createShape<ImageShape>({
               id: createShapeId(),
               type: IMAGE_TYPE,
-              x: center.x - 200 + offset,
-              y: center.y - 150 + offset,
+              x: center.x - dims.w / 2 + offset,
+              y: center.y - dims.h / 2 + offset,
               props: {
                 filePath,
                 fileName: `paste-${Date.now()}.png`,
-                w: 400,
-                h: 300,
+                w: dims.w,
+                h: dims.h,
               },
             })
           } catch (err) {
@@ -660,13 +710,19 @@ function CanvasInternals() {
           asuka.copyToClipboard('file-binary', s.props.filePath)
         }
       } else {
-        const texts = ourShapes.map((s) => {
-          if (isNoteShape(s)) return s.props.content
-          if (isImageShape(s)) return s.props.filePath
-          if (isFileShape(s)) return s.props.filePath
-          return ''
-        }).filter(Boolean)
-        asuka.copyToClipboard('text', texts.join('\n'))
+        // Multiple shapes: if all are file shapes, copy as file references
+        const allFiles = ourShapes.every(isFileShape)
+        if (allFiles) {
+          asuka.copyFilesToClipboard(ourShapes.map((s) => s.props.filePath))
+        } else {
+          const texts = ourShapes.map((s) => {
+            if (isNoteShape(s)) return s.props.content
+            if (isImageShape(s)) return s.props.filePath
+            if (isFileShape(s)) return s.props.filePath
+            return ''
+          }).filter(Boolean)
+          asuka.copyToClipboard('text', texts.join('\n'))
+        }
       }
     }
 
@@ -690,7 +746,7 @@ function CanvasInternals() {
 
 let addCounter = 0
 
-function addItemToCanvas(editor: Editor, item: CanvasItem) {
+async function addItemToCanvas(editor: Editor, item: CanvasItem) {
   const vp = editor.getViewportScreenBounds()
   const center = editor.screenToPage({
     x: vp.x + vp.w / 2,
@@ -714,16 +770,17 @@ function addItemToCanvas(editor: Editor, item: CanvasItem) {
       props: { content: item.content || '', w: 260, h: 160 },
     })
   } else if (item.kind === 'image') {
+    const dims = await getImageDims(item.filePath || '')
     editor.createShape<ImageShape>({
       id,
       type: IMAGE_TYPE,
-      x: center.x - 200 + offset,
-      y: center.y - 150 + offset,
+      x: center.x - dims.w / 2 + offset,
+      y: center.y - dims.h / 2 + offset,
       props: {
         filePath: item.filePath || '',
         fileName: item.fileName || 'image',
-        w: 400,
-        h: 300,
+        w: dims.w,
+        h: dims.h,
       },
     })
   } else if (item.kind === 'file') {

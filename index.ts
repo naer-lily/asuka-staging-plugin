@@ -3,7 +3,24 @@
 import { existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync } from 'fs'
 import { join, basename } from 'path'
 import { homedir } from 'os'
+import { execSync } from 'child_process'
 import { BrowserWindow, shell, ipcMain, clipboard, nativeImage } from 'electron'
+
+function writeFilePathsToClipboard(paths: string[]): void {
+  if (process.platform === 'win32') {
+    const psPaths = paths.map((p) => `'${p.replace(/'/g, "''")}'`).join(',')
+    execSync(`powershell -NoProfile -Command "Set-Clipboard -Path ${psPaths}"`, {
+      timeout: 5000,
+      windowsHide: true,
+    })
+  } else if (process.platform === 'darwin') {
+    // macOS: write file URLs to pasteboard
+    const urls = paths.map((p) => `file://${p}`).join(' ')
+    execSync(`osascript -e 'set the clipboard to {"${urls}"}'`, { timeout: 5000 })
+  } else {
+    clipboard.writeText(paths.join('\n'))
+  }
+}
 
 // ============================================================
 // Config
@@ -11,11 +28,48 @@ import { BrowserWindow, shell, ipcMain, clipboard, nativeImage } from 'electron'
 
 const STAGING_DIR = join(homedir(), '.asuka', 'data', 'staging-plugin')
 const STATE_FILE = join(STAGING_DIR, 'canvas-state.json')
+const PENDING_FILE = join(STAGING_DIR, 'pending-items.json')
 
 function ensureDir(): void {
   if (!existsSync(STAGING_DIR)) {
     mkdirSync(STAGING_DIR, { recursive: true })
   }
+}
+
+function readJsonFile<T>(path: string, fallback: T): T {
+  try {
+    if (existsSync(path)) {
+      return JSON.parse(readFileSync(path, 'utf-8'))
+    }
+  } catch (e) {
+    console.error('[staging-plugin] Failed to read JSON:', e)
+  }
+  return fallback
+}
+
+function writeJsonFile(path: string, data: unknown): void {
+  ensureDir()
+  writeFileSync(path, JSON.stringify(data), 'utf-8')
+}
+
+function readPendingItems(): CanvasItem[] {
+  return readJsonFile(PENDING_FILE, [])
+}
+
+function clearPendingItems(): void {
+  try {
+    if (existsSync(PENDING_FILE)) {
+      writeFileSync(PENDING_FILE, '[]', 'utf-8')
+    }
+  } catch (e) {
+    console.error('[staging-plugin] Failed to clear pending items:', e)
+  }
+}
+
+function appendPendingItems(items: CanvasItem[]): void {
+  const existing = readPendingItems()
+  existing.push(...items)
+  writeJsonFile(PENDING_FILE, existing)
 }
 
 // ============================================================
@@ -146,21 +200,10 @@ function setupIPC(): void {
         case 'file':
           clipboard.writeText(data) // Copy file path as text
           break
-        case 'file-binary': {
-          // Copy actual file content to clipboard
-          if (!existsSync(data)) break
-          const ext = basename(data).split('.').pop()?.toLowerCase() || ''
-          const imageExts = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico']
-          const textExts = ['txt', 'csv', 'json', 'xml', 'html', 'htm', 'md', 'log', 'yaml', 'yml']
-          if (imageExts.includes(ext)) {
-            clipboard.writeImage(nativeImage.createFromPath(data))
-          } else if (textExts.includes(ext)) {
-            clipboard.writeText(readFileSync(data, 'utf-8'))
-          } else {
-            clipboard.writeBuffer('application/octet-stream', readFileSync(data))
-          }
+        case 'file-binary':
+          // Copy file as file reference (like in file manager)
+          writeFilePathsToClipboard([data])
           break
-        }
         case 'file-name':
           clipboard.writeText(basename(data))
           break
@@ -188,8 +231,27 @@ function setupIPC(): void {
     }
   })
 
+  // Copy file paths to clipboard as file references (like in file manager)
+  ipcMain.handle('canvas:copyFilesToClipboard', (_event, paths: string[]) => {
+    try {
+      const validPaths = paths.filter((p) => existsSync(p))
+      if (validPaths.length > 0) {
+        writeFilePathsToClipboard(validPaths)
+      }
+    } catch (e) {
+      console.error('[staging-plugin] Failed to copy files:', e)
+    }
+  })
+
   // Close window (called by canvas after save completes)
   ipcMain.on('canvas:close-window', handleCloseWindow)
+
+  // Pending items (stashed without opening canvas)
+  ipcMain.handle('canvas:getPendingItems', () => readPendingItems())
+
+  ipcMain.handle('canvas:clearPendingItems', () => {
+    clearPendingItems()
+  })
 }
 
 function teardownIPC(): void {
@@ -198,7 +260,10 @@ function teardownIPC(): void {
   ipcMain.removeHandler('canvas:saveState')
   ipcMain.removeHandler('canvas:openFile')
   ipcMain.removeHandler('canvas:copyToClipboard')
+  ipcMain.removeHandler('canvas:copyFilesToClipboard')
   ipcMain.removeHandler('canvas:saveImage')
+  ipcMain.removeHandler('canvas:getPendingItems')
+  ipcMain.removeHandler('canvas:clearPendingItems')
   ipcMain.removeAllListeners('canvas:close-window')
 }
 
@@ -249,12 +314,16 @@ function processItem(item: Asuka.DropPayload): CanvasItem | null {
 function sendToCanvas(items: CanvasItem[]): void {
   if (items.length === 0) return
 
-  const win = getOrCreateCanvas()
-
-  if (win.webContents.isLoading()) {
-    pendingItems.push(...items)
+  if (canvasWindow && !canvasWindow.isDestroyed()) {
+    // Canvas is open: send directly via IPC
+    if (canvasWindow.webContents.isLoading()) {
+      pendingItems.push(...items)
+    } else {
+      canvasWindow.webContents.send('canvas:items-added', items)
+    }
   } else {
-    win.webContents.send('canvas:items-added', items)
+    // Canvas not open: stash to file, user can open later
+    appendPendingItems(items)
   }
 }
 
@@ -283,7 +352,7 @@ const plugin: Asuka.IPlugin = {
     teardownIPC()
   },
 
-  // Drag commands: 贴到画布
+  // Drag commands: 贴到画布 (silent, no window)
   buildDragCommands(meta: Asuka.DragMetadata): Asuka.CommandDef[] {
     if (!meta.hasFiles && !meta.hasText && !meta.hasHtml && !meta.hasImage) return []
 
@@ -293,25 +362,18 @@ const plugin: Asuka.IPlugin = {
         name: '贴到画布',
         icon: '🎨',
         execute(ctx: Asuka.ExecuteContext) {
+          if (!ctx.items || ctx.items.length == 0) return
+
           const items: CanvasItem[] = []
-          if (!ctx.items || ctx.items.length == 0) {
-            return
-          }
-
-          if (ctx.items.length == 1) {
-            const processed = processItem(ctx.items[0])
-            if (processed) items.push(processed)
-            sendToCanvas(items)
-            ctx.toast(`已贴入画布 (${items.length} 项)`)
-            return
-          }
-
           for (const item of ctx.items) {
             const processed = processItem(item)
             if (processed) items.push(processed)
           }
           sendToCanvas(items)
-          ctx.toast(`已贴入画布 (${items.length} 项)`)
+          const isOpen = canvasWindow && !canvasWindow.isDestroyed()
+          ctx.toast(isOpen
+            ? `已贴入画布 (${items.length} 项)`
+            : `已暂存 (${items.length} 项)，打开画布可查看`)
         },
       },
     ]
@@ -322,9 +384,26 @@ const plugin: Asuka.IPlugin = {
     return []
   },
 
-  // Context menu: 打开画布
-  buildContextCommands(_items: Asuka.DropPayload[]): Asuka.CommandDef[] {
+  // Context menu: 贴入画布 + 打开画布
+  buildContextCommands(payloads: Asuka.DropPayload[]): Asuka.CommandDef[] {
     return [
+      {
+        id: 'stash-to-canvas-context',
+        name: '贴入暂存画布',
+        icon: '🎨',
+        execute(ctx: Asuka.ExecuteContext) {
+          const items: CanvasItem[] = []
+          for (const item of payloads) {
+            const processed = processItem(item)
+            if (processed) items.push(processed)
+          }
+          sendToCanvas(items)
+          const isOpen = canvasWindow && !canvasWindow.isDestroyed()
+          ctx.toast(isOpen
+            ? `已贴入画布 (${items.length} 项)`
+            : `已暂存 (${items.length} 项)，打开画布可查看`)
+        },
+      },
       {
         id: 'open-canvas',
         name: '打开暂存画布',
